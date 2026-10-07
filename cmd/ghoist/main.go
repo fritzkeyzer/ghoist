@@ -1,3 +1,5 @@
+//go:build unix
+
 // Ghoist builds, runs and live-reloads a Go program. Use it in place of go build.
 //
 //	ghoist [flags] [build args] [-- app args]
@@ -6,12 +8,14 @@
 // ghoist's own flags:
 //
 //	ghoist ./cmd/server -- -addr :8080
-//	ghoist -idle 2s -- -tags dev ./cmd/server -- -addr :8080
+//	ghoist -cooldown 2s -- -tags dev ./cmd/server -- -addr :8080
 //
 // Ghoist watches the source dirs of every non-std dependency outside the module
-// cache. Once changes have settled for the idle period, or every poll interval
-// regardless, it rebuilds. The app is restarted only when the build succeeds and
-// the binary differs from the one running.
+// cache. A change rebuilds immediately; further changes within the cooldown are
+// batched into one rebuild when it ends. It also rebuilds every poll interval
+// regardless. The app is restarted only when the build succeeds and the binary
+// differs from the one running. If the app exits on its own it is restarted,
+// with a backoff while it keeps dying quickly.
 package main
 
 import (
@@ -32,15 +36,17 @@ import (
 	"os/signal"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
 )
 
 func main() {
-	idle := flag.Duration("idle", 10*time.Second, "quiet period after a change before rebuilding")
+	cooldown := flag.Duration("cooldown", 5*time.Second, "minimum time between change-triggered rebuilds")
 	poll := flag.Duration("poll", 2*time.Minute, "rebuild interval, regardless of changes")
 	grace := flag.Duration("grace", 5*time.Second, "wait after SIGTERM before SIGKILL")
+	keepAlive := flag.Bool("keepalive", true, "restart the app if it exits, with backoff")
 	flag.Usage = func() {
 		fmt.Fprintln(os.Stderr, "usage: ghoist [flags] [build args] [-- app args]")
 		flag.PrintDefaults()
@@ -55,47 +61,64 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	if err := os.MkdirAll(filepath.Join(cache, "ghoist"), 0o755); err != nil {
-		log.Fatal(err)
+	root := filepath.Join(cache, "ghoist")
+	// Remove run dirs left by ghoists that died without cleaning up (SIGKILL).
+	old, _ := filepath.Glob(filepath.Join(root, "run-*"))
+	for _, d := range old {
+		pid, err := strconv.Atoi(strings.TrimPrefix(filepath.Base(d), "run-"))
+		if err != nil || syscall.Kill(pid, 0) == syscall.ESRCH {
+			os.RemoveAll(d)
+		}
 	}
-	dir, err := os.MkdirTemp(filepath.Join(cache, "ghoist"), "run-")
-	if err != nil {
+	dir := filepath.Join(root, fmt.Sprintf("run-%d", os.Getpid()))
+	os.RemoveAll(dir) // stale, from a reused pid
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		log.Fatal(err)
 	}
 	defer os.RemoveAll(dir)
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	sigs := []os.Signal{os.Interrupt, syscall.SIGTERM, syscall.SIGHUP}
+	ctx, stop := signal.NotifyContext(context.Background(), sigs...)
 	defer stop()
 
-	g := &ghoist{dir: dir, buildArgs: buildArgs, appArgs: appArgs, grace: *grace}
+	g := &ghoist{ctx: ctx, dir: dir, buildArgs: buildArgs, appArgs: appArgs, grace: *grace}
 	g.rebuild("start")
 
-	tick := time.NewTicker(time.Second)
+	tick := time.NewTicker(500 * time.Millisecond)
 	repoll := time.NewTicker(*poll)
 	fp := fingerprint(g.dirs)
-	var changed time.Time
+	var last time.Time // last change-triggered rebuild
+	pending := false
 	for {
 		select {
 		case <-ctx.Done():
-			stop() // a second ^C kills ghoist outright
-			if g.app != nil {
-				g.app.stop(g.grace)
-			}
+			// A second signal skips the grace period.
+			force := make(chan os.Signal, 1)
+			signal.Notify(force, sigs...)
+			stop()
+			g.app.stop(g.grace, force)
 			return
 		case <-repoll.C:
 			g.rebuild("poll")
 		case now := <-tick.C:
 			if f := fingerprint(g.dirs); f != fp {
-				if changed.IsZero() {
-					log.Printf("change detected, rebuilding after %s idle", *idle)
+				if !pending && now.Sub(last) < *cooldown {
+					log.Printf("change detected, rebuilding in %s", (*cooldown - now.Sub(last)).Round(time.Second))
 				}
-				fp, changed = f, now
-				continue
+				fp, pending = f, true
 			}
-			if !changed.IsZero() && now.Sub(changed) >= *idle {
-				changed = time.Time{}
+			if pending && now.Sub(last) >= *cooldown {
+				pending, last = false, now
+				dirs := g.dirs
 				g.rebuild("change")
-				fp = fingerprint(g.dirs)
+				// Keep the pre-build fingerprint so edits made during the build
+				// still trigger, unless the watched dirs themselves changed.
+				if !slices.Equal(dirs, g.dirs) {
+					fp = fingerprint(g.dirs)
+				}
+			}
+			if *keepAlive {
+				g.keepAlive()
 			}
 		}
 	}
@@ -110,16 +133,22 @@ func splitArgs(args []string) (build, app []string) {
 }
 
 type ghoist struct {
+	ctx       context.Context // cancelled on shutdown
 	dir       string
 	buildArgs []string
 	appArgs   []string
 	grace     time.Duration
 
-	dirs []string // source dirs to watch
-	bin  string   // running binary
-	hash string   // of the running binary
-	app  *proc
+	dirs     []string // source dirs to watch
+	bin      string   // running binary
+	hash     string   // of the running binary
+	app      *proc
+	buildErr string        // last build error, to avoid repeating it
+	backoff  time.Duration // between restarts of the same binary
+	retry    time.Time     // earliest next restart of the same binary
 }
+
+const maxBackoff = 30 * time.Second
 
 // rebuild builds the app and, if the binary changed, swaps the running process.
 func (g *ghoist) rebuild(reason string) {
@@ -131,10 +160,19 @@ func (g *ghoist) rebuild(reason string) {
 
 	t0 := time.Now()
 	next := filepath.Join(g.dir, "next")
-	if err := build(next, g.buildArgs); err != nil {
-		log.Printf("build failed (%s):\n%v", reason, err)
+	if err := build(g.ctx, next, g.buildArgs); err != nil {
+		if g.ctx.Err() != nil {
+			return // interrupted by shutdown
+		}
+		if msg := err.Error(); msg != g.buildErr {
+			g.buildErr = msg
+			log.Printf("build failed (%s):\n%v", reason, err)
+		} else if reason != "poll" {
+			log.Printf("build still failing (%s)", reason)
+		}
 		return
 	}
+	g.buildErr = ""
 	took := time.Since(t0).Round(time.Millisecond)
 
 	hash, err := hashFile(next)
@@ -147,6 +185,11 @@ func (g *ghoist) rebuild(reason string) {
 			log.Printf("build unchanged (%s, %s)", reason, took)
 		}
 		os.Remove(next)
+		// A change may have fixed whatever killed the app (config, .env), so
+		// don't make it wait out the backoff.
+		if reason != "poll" && !g.app.running() {
+			g.run(true)
+		}
 		return
 	}
 	bin := filepath.Join(g.dir, hash[:12])
@@ -156,20 +199,44 @@ func (g *ghoist) rebuild(reason string) {
 	}
 	log.Printf("built %s (%s, %s, watching %d dirs)", hash[:12], reason, took, len(g.dirs))
 
-	if g.app != nil {
-		g.app.stop(g.grace)
-		os.Remove(g.bin)
-	}
+	old := g.bin
 	g.bin, g.hash = bin, hash
-	g.app, err = start(bin, g.appArgs)
-	if err != nil {
+	g.run(true)
+	if old != "" {
+		os.Remove(old)
+	}
+}
+
+// keepAlive restarts the app if it is not running and the backoff has passed.
+func (g *ghoist) keepAlive() {
+	if g.bin == "" || g.app.running() || time.Now().Before(g.retry) {
+		return
+	}
+	log.Printf("restarting app")
+	g.run(false)
+}
+
+// run stops the app if running and starts g.bin. A fresh run resets the
+// backoff; otherwise it doubles while the app keeps dying within maxBackoff.
+func (g *ghoist) run(fresh bool) {
+	if g.app != nil {
+		g.app.stop(g.grace, nil)
+	}
+	if fresh || g.app != nil && g.app.uptime >= maxBackoff {
+		g.backoff = time.Second
+	} else {
+		g.backoff = min(2*g.backoff, maxBackoff)
+	}
+	g.retry = time.Now().Add(g.backoff)
+	var err error
+	if g.app, err = start(g.bin, g.appArgs); err != nil {
 		log.Printf("start: %v", err)
 	}
 }
 
 // build runs go build, returning its output as the error on failure.
-func build(out string, args []string) error {
-	cmd := exec.Command("go", append([]string{"build", "-o", out}, args...)...)
+func build(ctx context.Context, out string, args []string) error {
+	cmd := exec.CommandContext(ctx, "go", append([]string{"build", "-o", out}, args...)...)
 	if b, err := cmd.CombinedOutput(); err != nil {
 		return errors.New(strings.TrimSpace(string(b)))
 	}
@@ -257,8 +324,9 @@ func hashFile(path string) (string, error) {
 // proc is a running app. It gets its own process group, so ^C reaches ghoist
 // only and stop signals the app along with any children it spawned.
 type proc struct {
-	pid  int
-	done chan struct{}
+	pid    int
+	done   chan struct{}
+	uptime time.Duration // set before done is closed
 }
 
 func start(bin string, args []string) (*proc, error) {
@@ -270,20 +338,33 @@ func start(bin string, args []string) (*proc, error) {
 	}
 	p := &proc{pid: cmd.Process.Pid, done: make(chan struct{})}
 	log.Printf("started pid %d", p.pid)
+	t0 := time.Now()
 	go func() {
 		cmd.Wait()
+		p.uptime = time.Since(t0)
 		log.Printf("pid %d exited: %v", p.pid, cmd.ProcessState)
 		close(p.done)
 	}()
 	return p, nil
 }
 
-// stop sends SIGTERM, then SIGKILL if the app is still running after grace.
-func (p *proc) stop(grace time.Duration) {
+func (p *proc) running() bool {
+	if p == nil {
+		return false
+	}
 	select {
 	case <-p.done:
-		return
+		return false
 	default:
+		return true
+	}
+}
+
+// stop sends SIGTERM, then SIGKILL if the app is still running after grace or
+// on a receive from force.
+func (p *proc) stop(grace time.Duration, force <-chan os.Signal) {
+	if !p.running() {
+		return
 	}
 	log.Printf("stopping pid %d", p.pid)
 	syscall.Kill(-p.pid, syscall.SIGTERM)
@@ -291,6 +372,10 @@ func (p *proc) stop(grace time.Duration) {
 	case <-p.done:
 	case <-time.After(grace):
 		log.Printf("pid %d still running after %s, killing", p.pid, grace)
+		syscall.Kill(-p.pid, syscall.SIGKILL)
+		<-p.done
+	case <-force:
+		log.Printf("killing pid %d", p.pid)
 		syscall.Kill(-p.pid, syscall.SIGKILL)
 		<-p.done
 	}
