@@ -8,11 +8,12 @@
 // ghoist's own flags:
 //
 //	ghoist ./cmd/server -- -addr :8080
-//	ghoist -cooldown 2s -- -tags dev ./cmd/server -- -addr :8080
+//	ghoist -debounce 0 -cooldown 2s -- -tags dev ./cmd/server -- -addr :8080
 //
 // Ghoist watches the source dirs of every non-std dependency outside the module
-// cache. A change rebuilds immediately; further changes within the cooldown are
-// batched into one rebuild when it ends. It also rebuilds every poll interval
+// cache. A change rebuilds once the dirs have been quiet for the debounce; with
+// -debounce 0 it rebuilds immediately. Changes within the cooldown of the last
+// change-triggered rebuild are batched into one rebuild when it ends. It also rebuilds every poll interval
 // regardless. The app is restarted only when the build succeeds and the binary
 // differs from the one running. If the app exits on its own it is restarted,
 // with a backoff while it keeps dying quickly.
@@ -43,6 +44,7 @@ import (
 )
 
 func main() {
+	debounce := flag.Duration("debounce", 5*time.Second, "wait for no changes this long before rebuilding (0 rebuilds immediately)")
 	cooldown := flag.Duration("cooldown", 5*time.Second, "minimum time between change-triggered rebuilds")
 	poll := flag.Duration("poll", 2*time.Minute, "rebuild interval, regardless of changes")
 	grace := flag.Duration("grace", 5*time.Second, "wait after SIGTERM before SIGKILL")
@@ -87,7 +89,8 @@ func main() {
 	tick := time.NewTicker(500 * time.Millisecond)
 	repoll := time.NewTicker(*poll)
 	fp := fingerprint(g.dirs)
-	var last time.Time // last change-triggered rebuild
+	var last time.Time    // last change-triggered rebuild
+	var changed time.Time // last detected change
 	pending := false
 	for {
 		select {
@@ -102,12 +105,12 @@ func main() {
 			g.rebuild("poll")
 		case now := <-tick.C:
 			if f := fingerprint(g.dirs); f != fp {
-				if !pending && now.Sub(last) < *cooldown {
-					log.Printf("change detected, rebuilding in %s", (*cooldown - now.Sub(last)).Round(time.Second))
+				if wait := max(*debounce, *cooldown-now.Sub(last)); !pending && wait > 0 {
+					log.Printf("change detected, rebuilding in %s", wait.Round(time.Second))
 				}
-				fp, pending = f, true
+				fp, pending, changed = f, true, now
 			}
-			if pending && now.Sub(last) >= *cooldown {
+			if pending && now.Sub(changed) >= *debounce && now.Sub(last) >= *cooldown {
 				pending, last = false, now
 				dirs := g.dirs
 				g.rebuild("change")
