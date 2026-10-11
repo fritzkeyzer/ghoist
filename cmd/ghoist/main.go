@@ -10,6 +10,10 @@
 //	ghoist ./cmd/server -- -addr :8080
 //	ghoist -debounce 0 -cooldown 2s -- -tags dev ./cmd/server -- -addr :8080
 //
+// Before each build ghoist runs go generate with the same build args, so
+// //go:generate directives in the built package rerun on every change. Disable
+// with -generate=false.
+//
 // Ghoist watches the source dirs of every non-std dependency outside the module
 // cache. A change rebuilds once the dirs have been quiet for the debounce; with
 // -debounce 0 it rebuilds immediately. Changes within the cooldown of the last
@@ -48,6 +52,7 @@ func main() {
 	cooldown := flag.Duration("cooldown", 5*time.Second, "minimum time between change-triggered rebuilds")
 	poll := flag.Duration("poll", 2*time.Minute, "rebuild interval, regardless of changes")
 	grace := flag.Duration("grace", 5*time.Second, "wait after SIGTERM before SIGKILL")
+	generate := flag.Bool("generate", true, "run go generate before each build")
 	keepAlive := flag.Bool("keepalive", true, "restart the app if it exits, with backoff")
 	flag.Usage = func() {
 		fmt.Fprintln(os.Stderr, "usage: ghoist [flags] [build args] [-- app args]")
@@ -83,12 +88,11 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), sigs...)
 	defer stop()
 
-	g := &ghoist{ctx: ctx, dir: dir, buildArgs: buildArgs, appArgs: appArgs, grace: *grace}
+	g := &ghoist{ctx: ctx, dir: dir, buildArgs: buildArgs, appArgs: appArgs, grace: *grace, generate: *generate}
 	g.rebuild("start")
 
 	tick := time.NewTicker(500 * time.Millisecond)
 	repoll := time.NewTicker(*poll)
-	fp := fingerprint(g.dirs)
 	var last time.Time    // last change-triggered rebuild
 	var changed time.Time // last detected change
 	pending := false
@@ -104,21 +108,15 @@ func main() {
 		case <-repoll.C:
 			g.rebuild("poll")
 		case now := <-tick.C:
-			if f := fingerprint(g.dirs); f != fp {
+			if f := fingerprint(g.dirs); f != g.fp {
 				if wait := max(*debounce, *cooldown-now.Sub(last)); !pending && wait > 0 {
 					log.Printf("change detected, rebuilding in %s", wait.Round(time.Second))
 				}
-				fp, pending, changed = f, true, now
+				g.fp, pending, changed = f, true, now
 			}
 			if pending && now.Sub(changed) >= *debounce && now.Sub(last) >= *cooldown {
 				pending, last = false, now
-				dirs := g.dirs
 				g.rebuild("change")
-				// Keep the pre-build fingerprint so edits made during the build
-				// still trigger, unless the watched dirs themselves changed.
-				if !slices.Equal(dirs, g.dirs) {
-					fp = fingerprint(g.dirs)
-				}
 			}
 			if *keepAlive {
 				g.keepAlive()
@@ -141,8 +139,10 @@ type ghoist struct {
 	buildArgs []string
 	appArgs   []string
 	grace     time.Duration
+	generate  bool
 
 	dirs     []string // source dirs to watch
+	fp       uint64   // fingerprint of dirs, taken before the last build
 	bin      string   // running binary
 	hash     string   // of the running binary
 	app      *proc
@@ -153,17 +153,28 @@ type ghoist struct {
 
 const maxBackoff = 30 * time.Second
 
-// rebuild builds the app and, if the binary changed, swaps the running process.
+// rebuild generates and builds the app and, if the binary changed, swaps the
+// running process.
 func (g *ghoist) rebuild(reason string) {
+	t0 := time.Now()
+	var err error
+	if g.generate {
+		err = goCmd(g.ctx, append([]string{"generate"}, g.buildArgs...)...)
+	}
 	if dirs, err := deps(g.buildArgs); err != nil {
 		log.Printf("list deps: %v", err)
 	} else {
 		g.dirs = dirs
 	}
+	// Fingerprint after generating, so generated files don't trigger another
+	// rebuild, but before building, so edits made during the build do.
+	g.fp = fingerprint(g.dirs)
 
-	t0 := time.Now()
 	next := filepath.Join(g.dir, "next")
-	if err := build(g.ctx, next, g.buildArgs); err != nil {
+	if err == nil {
+		err = goCmd(g.ctx, append([]string{"build", "-o", next}, g.buildArgs...)...)
+	}
+	if err != nil {
 		if g.ctx.Err() != nil {
 			return // interrupted by shutdown
 		}
@@ -237,9 +248,9 @@ func (g *ghoist) run(fresh bool) {
 	}
 }
 
-// build runs go build, returning its output as the error on failure.
-func build(ctx context.Context, out string, args []string) error {
-	cmd := exec.CommandContext(ctx, "go", append([]string{"build", "-o", out}, args...)...)
+// goCmd runs the go command, returning its output as the error on failure.
+func goCmd(ctx context.Context, args ...string) error {
+	cmd := exec.CommandContext(ctx, "go", args...)
 	if b, err := cmd.CombinedOutput(); err != nil {
 		return errors.New(strings.TrimSpace(string(b)))
 	}

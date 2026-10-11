@@ -16,6 +16,31 @@ the `-cooldown` (default 5s) after a rebuild are batched into one rebuild when i
 The app is restarted only when the build succeeds and the binary changed:
 SIGTERM first, then SIGKILL after `-grace` (default 5s).
 
+## go generate
+
+Before every build, ghoist runs `go generate` with the same build args
+(`-generate=false` to skip). So prefer `//go:generate` directives for codegen:
+then one command regenerates, rebuilds and restarts on every change.
+
+Pin generators as Go tools (Go 1.24+) so `go tool` runs the right version:
+
+```sh
+go get -tool github.com/a-h/templ/cmd/templ
+go get -tool github.com/sqlc-dev/sqlc/cmd/sqlc
+```
+
+Then add the directives to the package you build, e.g. `cmd/server/main.go`
+(directives run in that package's dir):
+
+```go
+//go:generate go tool templ generate -path ../../web
+//go:generate go tool sqlc generate -f ../../sqlc.yaml
+package main
+```
+
+Ghoist only watches dirs your build depends on. Inputs that live elsewhere
+(e.g. `.sql` files) are picked up by the `-poll` rebuild.
+
 If the app exits on its own, it is restarted (`-keepalive`, default on). The delay
 doubles from 1s up to 30s while it keeps dying within 30s of starting.
 
