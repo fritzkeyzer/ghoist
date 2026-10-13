@@ -39,6 +39,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -53,7 +54,9 @@ func main() {
 	poll := flag.Duration("poll", 2*time.Minute, "rebuild interval, regardless of changes")
 	grace := flag.Duration("grace", 5*time.Second, "wait after SIGTERM before SIGKILL")
 	generate := flag.Bool("generate", true, "run go generate before each build")
+	watch := flag.Bool("watch", true, "rebuild on changes and every poll interval; false builds once")
 	keepAlive := flag.Bool("keepalive", true, "restart the app if it exits, with backoff")
+	logDir := flag.String("logs", "", "also write logs to this dir: ghoist's to logs_ghoist.txt, the app's to a new file per run")
 	flag.Usage = func() {
 		fmt.Fprintln(os.Stderr, "usage: ghoist [flags] [build args] [-- app args]")
 		flag.PrintDefaults()
@@ -63,6 +66,15 @@ func main() {
 	log.SetPrefix("ghoist: ")
 
 	buildArgs, appArgs := splitArgs(flag.Args())
+
+	stdout, stderr := io.Writer(os.Stdout), io.Writer(os.Stderr)
+	if *logDir != "" {
+		closeLogs, err := openLogs(*logDir, buildArgs, &stdout, &stderr)
+		if err != nil {
+			log.Fatal(err)
+		}
+		defer closeLogs()
+	}
 
 	cache, err := os.UserCacheDir()
 	if err != nil {
@@ -88,11 +100,14 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), sigs...)
 	defer stop()
 
-	g := &ghoist{ctx: ctx, dir: dir, buildArgs: buildArgs, appArgs: appArgs, grace: *grace, generate: *generate}
+	g := &ghoist{ctx: ctx, dir: dir, buildArgs: buildArgs, appArgs: appArgs, grace: *grace, generate: *generate, stdout: stdout, stderr: stderr}
 	g.rebuild("start")
 
 	tick := time.NewTicker(500 * time.Millisecond)
 	repoll := time.NewTicker(*poll)
+	if !*watch {
+		repoll.Stop()
+	}
 	var last time.Time    // last change-triggered rebuild
 	var changed time.Time // last detected change
 	pending := false
@@ -108,7 +123,9 @@ func main() {
 		case <-repoll.C:
 			g.rebuild("poll")
 		case now := <-tick.C:
-			if f := fingerprint(g.dirs); f != g.fp {
+			if !*watch {
+				// pending stays false, so only keepAlive runs.
+			} else if f := fingerprint(g.dirs); f != g.fp {
 				if wait := max(*debounce, *cooldown-now.Sub(last)); !pending && wait > 0 {
 					log.Printf("change detected, rebuilding in %s", wait.Round(time.Second))
 				}
@@ -123,6 +140,44 @@ func main() {
 			}
 		}
 	}
+}
+
+// openLogs appends ghoist's log to dir/logs_ghoist.txt, shared by every run,
+// and tees stdout and stderr, which the app writes to, into a new file per run.
+func openLogs(dir string, buildArgs []string, stdout, stderr *io.Writer) (close func(), err error) {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, err
+	}
+	open := func(name string) (*os.File, error) {
+		return os.OpenFile(filepath.Join(dir, name), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	}
+	host, err := open("logs_ghoist.txt")
+	if err != nil {
+		return nil, err
+	}
+	name := appName(buildArgs)
+	app, err := open(fmt.Sprintf("log_%s_%s.txt", time.Now().Format("2006-01-02T15-04-05"), name))
+	if err != nil {
+		host.Close()
+		return nil, err
+	}
+	// Runs share the host log, so date each line and tag it with the app.
+	log.SetOutput(io.MultiWriter(os.Stderr, host))
+	log.SetFlags(log.Ldate | log.Ltime)
+	log.SetPrefix(fmt.Sprintf("ghoist %s: ", name))
+	log.Printf("app output to %s", app.Name())
+	*stdout, *stderr = io.MultiWriter(os.Stdout, app), io.MultiWriter(os.Stderr, app)
+	return func() { app.Close(); host.Close() }, nil
+}
+
+// appName returns the last element of the built package's import path.
+func appName(buildArgs []string) string {
+	out, err := exec.Command("go", append([]string{"list", "-f", "{{.ImportPath}}"}, buildArgs...)...).Output()
+	if err != nil || len(out) == 0 {
+		return "app"
+	}
+	first, _, _ := strings.Cut(strings.TrimSpace(string(out)), "\n")
+	return path.Base(first)
 }
 
 // splitArgs splits args at the first "--" into build and app args.
@@ -140,6 +195,8 @@ type ghoist struct {
 	appArgs   []string
 	grace     time.Duration
 	generate  bool
+	stdout    io.Writer // for the app
+	stderr    io.Writer
 
 	dirs     []string // source dirs to watch
 	fp       uint64   // fingerprint of dirs, taken before the last build
@@ -243,7 +300,7 @@ func (g *ghoist) run(fresh bool) {
 	}
 	g.retry = time.Now().Add(g.backoff)
 	var err error
-	if g.app, err = start(g.bin, g.appArgs); err != nil {
+	if g.app, err = start(g.bin, g.appArgs, g.stdout, g.stderr); err != nil {
 		log.Printf("start: %v", err)
 	}
 }
@@ -336,16 +393,17 @@ func hashFile(path string) (string, error) {
 }
 
 // proc is a running app. It gets its own process group, so ^C reaches ghoist
-// only and stop signals the app along with any children it spawned.
+// only and stop signals the app along with any children it spawned. That also
+// stops children holding a non-file stdout pipe open, which would block Wait.
 type proc struct {
 	pid    int
 	done   chan struct{}
 	uptime time.Duration // set before done is closed
 }
 
-func start(bin string, args []string) (*proc, error) {
+func start(bin string, args []string, stdout, stderr io.Writer) (*proc, error) {
 	cmd := exec.Command(bin, args...)
-	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+	cmd.Stdout, cmd.Stderr = stdout, stderr
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
 		return nil, err

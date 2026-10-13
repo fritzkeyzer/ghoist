@@ -41,7 +41,22 @@ package main
 Ghoist only watches dirs your build depends on. Inputs that live elsewhere
 (e.g. `.sql` files) are picked up by the `-poll` rebuild.
 
+`-watch=false` builds once and never rebuilds; the app still restarts if it exits.
+
 If the app exits on its own, it is restarted (`-keepalive`, default on). The delay
 doubles from 1s up to 30s while it keeps dying within 30s of starting.
+
+## Logs
+
+`-logs dir` also writes logs to files, e.g. for agents to grep live and past runs:
+
+- `dir/logs_ghoist.txt`: ghoist's own log, appended to by every run, each line
+  dated and tagged with the app name.
+- `dir/log_<timestamp>_<app>.txt`: the app's stdout and stderr, a new file per run.
+
+Writes go straight to the file, so readers see them immediately. Don't point
+`-logs` at a watched source dir (e.g. `.`): every write would count as a change.
+Use a subdir like `logs`, or `.logs`. With `-logs`, the app's output goes through a pipe, so it
+may stop printing colours.
 
 Unix only (macOS, Linux, BSD).
