@@ -34,7 +34,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"io"
-	"log"
+	"log/slog"
 	"maps"
 	"os"
 	"os/exec"
@@ -46,6 +46,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/lmittmann/tint"
 )
 
 func main() {
@@ -62,23 +64,25 @@ func main() {
 		flag.PrintDefaults()
 	}
 	flag.Parse()
-	log.SetFlags(log.Ltime)
-	log.SetPrefix("ghoist: ")
+	// Colour only a terminal; the log files get plain text.
+	fi, _ := os.Stderr.Stat()
+	term := tint.NewHandler(os.Stderr, &tint.Options{TimeFormat: time.TimeOnly, NoColor: fi == nil || fi.Mode()&os.ModeCharDevice == 0})
+	slog.SetDefault(slog.New(term))
 
 	buildArgs, appArgs := splitArgs(flag.Args())
 
 	stdout, stderr := io.Writer(os.Stdout), io.Writer(os.Stderr)
 	if *logDir != "" {
-		closeLogs, err := openLogs(*logDir, buildArgs, &stdout, &stderr)
+		closeLogs, err := openLogs(*logDir, buildArgs, term, &stdout, &stderr)
 		if err != nil {
-			log.Fatal(err)
+			fatal(err)
 		}
 		defer closeLogs()
 	}
 
 	cache, err := os.UserCacheDir()
 	if err != nil {
-		log.Fatal(err)
+		fatal(err)
 	}
 	root := filepath.Join(cache, "ghoist")
 	// Remove run dirs left by ghoists that died without cleaning up (SIGKILL).
@@ -92,7 +96,7 @@ func main() {
 	dir := filepath.Join(root, fmt.Sprintf("run-%d", os.Getpid()))
 	os.RemoveAll(dir) // stale, from a reused pid
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		log.Fatal(err)
+		fatal(err)
 	}
 	defer os.RemoveAll(dir)
 
@@ -127,7 +131,7 @@ func main() {
 				// pending stays false, so only keepAlive runs.
 			} else if f := fingerprint(g.dirs); f != g.fp {
 				if wait := max(*debounce, *cooldown-now.Sub(last)); !pending && wait > 0 {
-					log.Printf("change detected, rebuilding in %s", wait.Round(time.Second))
+					slog.Info("change detected", "rebuild_in", wait.Round(time.Second))
 				}
 				g.fp, pending, changed = f, true, now
 			}
@@ -144,7 +148,7 @@ func main() {
 
 // openLogs appends ghoist's log to dir/logs_ghoist.txt, shared by every run,
 // and tees stdout and stderr, which the app writes to, into a new file per run.
-func openLogs(dir string, buildArgs []string, stdout, stderr *io.Writer) (close func(), err error) {
+func openLogs(dir string, buildArgs []string, term slog.Handler, stdout, stderr *io.Writer) (close func(), err error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
@@ -162,10 +166,9 @@ func openLogs(dir string, buildArgs []string, stdout, stderr *io.Writer) (close 
 		return nil, err
 	}
 	// Runs share the host log, so date each line and tag it with the app.
-	log.SetOutput(io.MultiWriter(os.Stderr, host))
-	log.SetFlags(log.Ldate | log.Ltime)
-	log.SetPrefix(fmt.Sprintf("ghoist %s: ", name))
-	log.Printf("app output to %s", app.Name())
+	file := slog.NewTextHandler(host, nil).WithAttrs([]slog.Attr{slog.String("app", name)})
+	slog.SetDefault(slog.New(slog.NewMultiHandler(term, file)))
+	slog.Info("app output", "file", app.Name())
 	*stdout, *stderr = io.MultiWriter(os.Stdout, app), io.MultiWriter(os.Stderr, app)
 	return func() { app.Close(); host.Close() }, nil
 }
@@ -178,6 +181,11 @@ func appName(buildArgs []string) string {
 	}
 	first, _, _ := strings.Cut(strings.TrimSpace(string(out)), "\n")
 	return path.Base(first)
+}
+
+func fatal(err error) {
+	slog.Error(err.Error())
+	os.Exit(1)
 }
 
 // splitArgs splits args at the first "--" into build and app args.
@@ -219,7 +227,7 @@ func (g *ghoist) rebuild(reason string) {
 		err = goCmd(g.ctx, append([]string{"generate"}, g.buildArgs...)...)
 	}
 	if dirs, err := deps(g.buildArgs); err != nil {
-		log.Printf("list deps: %v", err)
+		slog.Error("list deps", "err", err)
 	} else {
 		g.dirs = dirs
 	}
@@ -237,9 +245,9 @@ func (g *ghoist) rebuild(reason string) {
 		}
 		if msg := err.Error(); msg != g.buildErr {
 			g.buildErr = msg
-			log.Printf("build failed (%s):\n%v", reason, err)
+			slog.Error("build failed (" + reason + "):\n" + err.Error())
 		} else if reason != "poll" {
-			log.Printf("build still failing (%s)", reason)
+			slog.Warn("build still failing", "reason", reason)
 		}
 		return
 	}
@@ -248,12 +256,12 @@ func (g *ghoist) rebuild(reason string) {
 
 	hash, err := hashFile(next)
 	if err != nil {
-		log.Printf("hash: %v", err)
+		slog.Error("hash", "err", err)
 		return
 	}
 	if hash == g.hash {
 		if reason != "poll" {
-			log.Printf("build unchanged (%s, %s)", reason, took)
+			slog.Info("build unchanged", "reason", reason, "took", took)
 		}
 		os.Remove(next)
 		// A change may have fixed whatever killed the app (config, .env), so
@@ -265,10 +273,10 @@ func (g *ghoist) rebuild(reason string) {
 	}
 	bin := filepath.Join(g.dir, hash[:12])
 	if err := os.Rename(next, bin); err != nil {
-		log.Printf("build: %v", err)
+		slog.Error("build", "err", err)
 		return
 	}
-	log.Printf("built %s (%s, %s, watching %d dirs)", hash[:12], reason, took, len(g.dirs))
+	slog.Info("built", "hash", hash[:12], "reason", reason, "took", took, "dirs", len(g.dirs))
 
 	old := g.bin
 	g.bin, g.hash = bin, hash
@@ -283,7 +291,7 @@ func (g *ghoist) keepAlive() {
 	if g.bin == "" || g.app.running() || time.Now().Before(g.retry) {
 		return
 	}
-	log.Printf("restarting app")
+	slog.Info("restarting app")
 	g.run(false)
 }
 
@@ -301,7 +309,7 @@ func (g *ghoist) run(fresh bool) {
 	g.retry = time.Now().Add(g.backoff)
 	var err error
 	if g.app, err = start(g.bin, g.appArgs, g.stdout, g.stderr); err != nil {
-		log.Printf("start: %v", err)
+		slog.Error("start", "err", err)
 	}
 }
 
@@ -409,12 +417,12 @@ func start(bin string, args []string, stdout, stderr io.Writer) (*proc, error) {
 		return nil, err
 	}
 	p := &proc{pid: cmd.Process.Pid, done: make(chan struct{})}
-	log.Printf("started pid %d", p.pid)
+	slog.Info("started", "pid", p.pid)
 	t0 := time.Now()
 	go func() {
 		cmd.Wait()
 		p.uptime = time.Since(t0)
-		log.Printf("pid %d exited: %v", p.pid, cmd.ProcessState)
+		slog.Warn("exited", "pid", p.pid, "state", cmd.ProcessState.String())
 		close(p.done)
 	}()
 	return p, nil
@@ -438,16 +446,16 @@ func (p *proc) stop(grace time.Duration, force <-chan os.Signal) {
 	if !p.running() {
 		return
 	}
-	log.Printf("stopping pid %d", p.pid)
+	slog.Info("stopping", "pid", p.pid)
 	syscall.Kill(-p.pid, syscall.SIGTERM)
 	select {
 	case <-p.done:
 	case <-time.After(grace):
-		log.Printf("pid %d still running after %s, killing", p.pid, grace)
+		slog.Warn("still running, killing", "pid", p.pid, "grace", grace)
 		syscall.Kill(-p.pid, syscall.SIGKILL)
 		<-p.done
 	case <-force:
-		log.Printf("killing pid %d", p.pid)
+		slog.Warn("killing", "pid", p.pid)
 		syscall.Kill(-p.pid, syscall.SIGKILL)
 		<-p.done
 	}
