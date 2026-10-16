@@ -44,3 +44,18 @@ func TestDeps(t *testing.T) {
 		}
 	}
 }
+
+func TestSlug(t *testing.T) {
+	for in, want := range map[string]string{
+		"/src/ghoist/cmd/ghoist": "ghoist",
+		"/src/api/cmd":           "api",
+		"/src/api/server/main":   "server",
+		"/src/x/cmd/main":        "x",
+		"/a/b/c/cmd/main/cmd":    "cmd",
+		"/":                      "",
+	} {
+		if got := slug(in); got != want {
+			t.Errorf("slug(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

@@ -39,7 +39,6 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
-	"path"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -70,10 +69,11 @@ func main() {
 	slog.SetDefault(slog.New(term))
 
 	buildArgs, appArgs := splitArgs(flag.Args())
+	name := appName(buildArgs)
 
 	stdout, stderr := io.Writer(os.Stdout), io.Writer(os.Stderr)
 	if *logDir != "" {
-		closeLogs, err := openLogs(*logDir, buildArgs, term, &stdout, &stderr)
+		closeLogs, err := openLogs(*logDir, name, term, &stdout, &stderr)
 		if err != nil {
 			fatal(err)
 		}
@@ -104,7 +104,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), sigs...)
 	defer stop()
 
-	g := &ghoist{ctx: ctx, dir: dir, buildArgs: buildArgs, appArgs: appArgs, grace: *grace, generate: *generate, stdout: stdout, stderr: stderr}
+	g := &ghoist{ctx: ctx, dir: dir, name: name, buildArgs: buildArgs, appArgs: appArgs, grace: *grace, generate: *generate, stdout: stdout, stderr: stderr}
 	g.rebuild("start")
 
 	tick := time.NewTicker(500 * time.Millisecond)
@@ -148,7 +148,7 @@ func main() {
 
 // openLogs appends ghoist's log to dir/logs_ghoist.txt, shared by every run,
 // and tees stdout and stderr, which the app writes to, into a new file per run.
-func openLogs(dir string, buildArgs []string, term slog.Handler, stdout, stderr *io.Writer) (close func(), err error) {
+func openLogs(dir, name string, term slog.Handler, stdout, stderr *io.Writer) (close func(), err error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
@@ -159,7 +159,6 @@ func openLogs(dir string, buildArgs []string, term slog.Handler, stdout, stderr 
 	if err != nil {
 		return nil, err
 	}
-	name := appName(buildArgs)
 	app, err := open(fmt.Sprintf("log_%s_%s.txt", time.Now().Format("2006-01-02T15-04-05"), name))
 	if err != nil {
 		host.Close()
@@ -173,14 +172,26 @@ func openLogs(dir string, buildArgs []string, term slog.Handler, stdout, stderr 
 	return func() { app.Close(); host.Close() }, nil
 }
 
-// appName returns the last element of the built package's import path.
+// appName names the built package after its dir, see slug.
 func appName(buildArgs []string) string {
-	out, err := exec.Command("go", append([]string{"list", "-f", "{{.ImportPath}}"}, buildArgs...)...).Output()
+	out, err := exec.Command("go", append([]string{"list", "-f", "{{.Dir}}"}, buildArgs...)...).Output()
 	if err != nil || len(out) == 0 {
 		return "app"
 	}
 	first, _, _ := strings.Cut(strings.TrimSpace(string(out)), "\n")
-	return path.Base(first)
+	return slug(first)
+}
+
+// slug returns the last of dir's final three elements that isn't a generic
+// command folder like cmd or main, or else the last element.
+func slug(dir string) string {
+	parts := strings.Split(filepath.ToSlash(filepath.Clean(dir)), "/")
+	for i := len(parts) - 1; i >= max(0, len(parts)-3); i-- {
+		if p := parts[i]; p != "" && p != "cmd" && p != "main" {
+			return p
+		}
+	}
+	return parts[len(parts)-1]
 }
 
 func fatal(err error) {
@@ -199,6 +210,7 @@ func splitArgs(args []string) (build, app []string) {
 type ghoist struct {
 	ctx       context.Context // cancelled on shutdown
 	dir       string
+	name      string // binary name prefix, shown in process monitors
 	buildArgs []string
 	appArgs   []string
 	grace     time.Duration
@@ -271,12 +283,12 @@ func (g *ghoist) rebuild(reason string) {
 		}
 		return
 	}
-	bin := filepath.Join(g.dir, hash[:12])
+	bin := filepath.Join(g.dir, g.name+"-"+hash[:6])
 	if err := os.Rename(next, bin); err != nil {
 		slog.Error("build", "err", err)
 		return
 	}
-	slog.Info("built", "hash", hash[:12], "reason", reason, "took", took, "dirs", len(g.dirs))
+	slog.Info("built", "bin", filepath.Base(bin), "reason", reason, "took", took, "dirs", len(g.dirs))
 
 	old := g.bin
 	g.bin, g.hash = bin, hash
