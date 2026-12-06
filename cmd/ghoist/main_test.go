@@ -3,6 +3,7 @@
 package main
 
 import (
+	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
@@ -123,5 +124,20 @@ func TestSystemdQuote(t *testing.T) {
 		if got := systemdQuote(in); got != want {
 			t.Errorf("systemdQuote(%q) = %s; want %s", in, got, want)
 		}
+	}
+}
+
+func TestFingerprintFile(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "bin")
+	os.WriteFile(bin, []byte("a"), 0o755)
+	fp := fingerprint([]string{bin})
+	os.WriteFile(filepath.Join(dir, "other"), []byte("x"), 0o644)
+	if fingerprint([]string{bin}) != fp {
+		t.Error("a sibling file changed the fingerprint")
+	}
+	os.WriteFile(bin, []byte("bb"), 0o755)
+	if fingerprint([]string{bin}) == fp {
+		t.Error("changing the file kept the fingerprint")
 	}
 }

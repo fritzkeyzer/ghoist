@@ -2,6 +2,9 @@
 
 ## 2026-12-06
 
+- A prebuilt binary or command is watched as one file, not its dir, and never polled.
+- A command given as `ghoist pnpm dev`, or not on `$PATH`, fails with a clear error, not a go build one.
+- Daemon logs name apps (`app=server`), not their JSON entry.
 - `ghoist install` / `uninstall`: run the daemon as a launchd or systemd service.
 - `ghoist daemon`: run a ghoist per app listed in a JSON config, reloaded live.
 - Run a prebuilt binary, or any command via `sh -c`, in place of building.

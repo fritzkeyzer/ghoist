@@ -5,7 +5,7 @@
 //	ghoist [flags] [build args] [-- app args]
 //
 // If the only build arg is an executable (a path, or a name on $PATH), ghoist
-// runs it instead of building, and restarts it when the file changes.
+// runs it instead of building, and restarts it only when that file changes.
 //
 // ghoist daemon runs a ghoist per app listed in a config file, see daemon.
 // ghoist install runs the daemon as a launchd or systemd service, see install.
@@ -72,7 +72,7 @@ func main() {
 	}
 	debounce := flag.Duration("debounce", 5*time.Second, "wait for no changes this long before rebuilding (0 rebuilds immediately)")
 	cooldown := flag.Duration("cooldown", 5*time.Second, "minimum time between change-triggered rebuilds")
-	poll := flag.Duration("poll", 2*time.Minute, "rebuild interval, regardless of changes")
+	poll := flag.Duration("poll", 2*time.Minute, "rebuild interval, regardless of changes (Go builds only)")
 	grace := flag.Duration("grace", 30*time.Second, "wait after SIGTERM before SIGKILL")
 	generate := flag.Bool("generate", true, "run go generate before each build")
 	watch := flag.Bool("watch", true, "rebuild on changes and every poll interval; false builds once")
@@ -111,6 +111,15 @@ func main() {
 		}
 		defer closeLogs()
 	}
+	// A bare word that go list doesn't know is a command: say so, rather than
+	// leave go build to fail with "package x is not in std".
+	if w := append(buildArgs, "")[0]; prebuilt == "" && w != "" && !strings.ContainsAny(w, "./") && w[0] != '-' &&
+		exec.Command("go", append([]string{"list"}, buildArgs...)...).Run() != nil {
+		if _, err := exec.LookPath(w); err == nil {
+			fatal(fmt.Errorf("%s is a command, not a Go package: put its args after --, as in ghoist %s -- %s", w, w, strings.Join(buildArgs[1:], " ")))
+		}
+		fatal(fmt.Errorf("%s is neither a Go package nor a command on $PATH=%s", w, os.Getenv("PATH")))
+	}
 
 	cache, err := os.UserCacheDir()
 	if err != nil {
@@ -141,7 +150,7 @@ func main() {
 
 	tick := time.NewTicker(500 * time.Millisecond)
 	repoll := time.NewTicker(*poll)
-	if !*watch {
+	if !*watch || prebuilt != "" {
 		repoll.Stop()
 	}
 	var last time.Time    // last change-triggered rebuild
@@ -307,7 +316,7 @@ type ghoist struct {
 	stdout    io.Writer // for the app
 	stderr    io.Writer
 
-	dirs     []string // source dirs to watch
+	dirs     []string // source dirs to watch, or the prebuilt binary
 	fp       uint64   // fingerprint of dirs, taken before the last build
 	bin      string   // running binary
 	hash     string   // of the running binary
@@ -382,10 +391,11 @@ func (g *ghoist) rebuild(reason string) {
 }
 
 // build generates and builds the app to next, and fingerprints the dirs to
-// watch. A prebuilt binary is only watched.
+// watch. A prebuilt binary is only watched: the file itself, so a command
+// that hot-reloads on its own (pnpm dev) is never restarted under it.
 func (g *ghoist) build(next string) error {
 	if g.prebuilt != "" {
-		g.dirs = []string{filepath.Dir(g.prebuilt)}
+		g.dirs = []string{g.prebuilt}
 		g.fp = fingerprint(g.dirs)
 		return nil
 	}
@@ -488,12 +498,19 @@ func deps(buildArgs []string) ([]string, error) {
 	return slices.Sorted(maps.Keys(dirs)), nil
 }
 
-// fingerprint hashes the name, size and mtime of every entry in dirs.
-// Dotfiles and editor backups (~) are ignored.
+// fingerprint hashes the name, size and mtime of every entry in dirs, or of
+// the file itself if one is not a dir. Dotfiles and editor backups (~) are
+// ignored.
 func fingerprint(dirs []string) uint64 {
 	h := fnv.New64a()
 	for _, d := range dirs {
-		entries, _ := os.ReadDir(d)
+		entries, err := os.ReadDir(d)
+		if err != nil {
+			if info, err := os.Stat(d); err == nil {
+				fmt.Fprintln(h, d, info.Size(), info.ModTime().UnixNano())
+			}
+			continue
+		}
 		for _, e := range entries {
 			if strings.HasPrefix(e.Name(), ".") || strings.HasSuffix(e.Name(), "~") {
 				continue

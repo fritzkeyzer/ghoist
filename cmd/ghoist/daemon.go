@@ -85,6 +85,7 @@ func daemon(args []string) {
 	defer stop()
 
 	type child struct {
+		name    string
 		p       *proc // nil if it failed to start
 		backoff time.Duration
 		retry   time.Time // earliest restart, or a job's next run
@@ -117,7 +118,7 @@ func daemon(args []string) {
 		var stopping []*proc
 		for k, c := range children {
 			if _, ok := want[k]; !ok {
-				slog.Info("stopping app", "app", k)
+				slog.Info("stopping app", "app", c.name)
 				if c.p.running() {
 					syscall.Kill(c.p.pid, syscall.SIGTERM) // ghoist stops its app, honouring -grace
 					stopping = append(stopping, c.p)
@@ -135,7 +136,10 @@ func daemon(args []string) {
 			}
 			c := children[k]
 			if c == nil {
-				c = &child{}
+				c = &child{name: a.Name}
+				if c.name == "" {
+					c.name = strings.Join(a.Args, " ")
+				}
 				children[k] = c
 				if a.sched != nil {
 					c.retry = nextRun
@@ -146,7 +150,7 @@ func daemon(args []string) {
 			}
 			if c.p.running() {
 				if a.sched != nil {
-					slog.Warn("job still running, skipping a run", "app", k)
+					slog.Warn("job still running, skipping a run", "app", c.name)
 					c.retry = nextRun
 				}
 				continue
@@ -167,7 +171,7 @@ func daemon(args []string) {
 				c.backoff = min(max(2*c.backoff, time.Second), maxBackoff)
 				c.retry = time.Now().Add(c.backoff)
 			}
-			slog.Info("starting app", "app", k)
+			slog.Info("starting app", "app", c.name)
 			// An app's own flags come later and win.
 			args := append(flags, a.Args...)
 			if *logDir != "" {
@@ -175,7 +179,7 @@ func daemon(args []string) {
 			}
 			var err error
 			if c.p, err = start(self, args, a.Dir, os.Stdout, os.Stderr); err != nil {
-				slog.Error("start", "app", k, "err", err)
+				slog.Error("start", "app", c.name, "err", err)
 			}
 		}
 

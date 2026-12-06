@@ -24,7 +24,7 @@ need a leading `--` so ghoist doesn't take them as its own flags:
 Ghoist builds your app, runs it, and watches the source dirs it depends on.
 A change rebuilds once nothing else has changed for `-debounce` (default 5s, so a
 burst of edits is one rebuild); `-debounce 0` rebuilds immediately. Changes during
-the `-cooldown` (default 5s) after a rebuild are batched into one rebuild when it ends. It also rebuilds every `-poll` (default 2m).
+the `-cooldown` (default 5s) after a rebuild are batched into one rebuild when it ends. It also rebuilds every `-poll` (default 2m) when building Go source.
 The app is restarted only when the build succeeds and the binary changed:
 SIGTERM first, then SIGKILL after `-grace` (default 30s).
 
@@ -75,7 +75,10 @@ may stop printing colours.
 ## Binaries
 
 If the only build arg is an executable (a path, or a name on `$PATH`), ghoist runs
-it instead of building, and restarts it when the file changes:
+it instead of building. Ghoist watches only that file and restarts the command
+when it changes; there's no `-poll`. So a command that hot-reloads on its own
+(`pnpm -- dev`, `encore -- run`) runs undisturbed, restarted only if it exits or
+the tool is upgraded:
 
 ```sh
 ghoist ./bin/server -- -addr :8080
@@ -162,7 +165,7 @@ is ghoist's log or the app's own output, so one stream (a terminal, journald) sh
 
 ```
 daemon | 09:00:00 INF config loaded apps=8
-daemon | 09:00:00 INF starting app app="{\"dir\":\"/srv/api\",\"args\":[...]}"
+daemon | 09:00:00 INF starting app app=server
 web    | 09:00:00 INF started pid=4243
 caddy  | 09:00:00 INF started pid=4244
 server | 09:00:02 INF built bin=server-3f9a1c reason=start took=1.8s dirs=14
