@@ -8,6 +8,7 @@
 // runs it instead of building, and restarts it when the file changes.
 //
 // ghoist daemon runs a ghoist per app listed in a config file, see daemon.
+// ghoist install runs the daemon as a launchd or systemd service, see install.
 //
 // Build args go to go build and go list. To pass go build flags, put a -- after
 // ghoist's own flags:
@@ -56,9 +57,18 @@ import (
 )
 
 func main() {
-	if len(os.Args) > 1 && os.Args[1] == "daemon" {
-		daemon(os.Args[2:])
-		return
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "daemon":
+			daemon(os.Args[2:])
+			return
+		case "install":
+			install(os.Args[2:])
+			return
+		case "uninstall":
+			uninstall()
+			return
+		}
 	}
 	debounce := flag.Duration("debounce", 5*time.Second, "wait for no changes this long before rebuilding (0 rebuilds immediately)")
 	cooldown := flag.Duration("cooldown", 5*time.Second, "minimum time between change-triggered rebuilds")
@@ -71,7 +81,7 @@ func main() {
 	nameFlag := flag.String("name", "", "app name, in the binary, log files and -prefix (default: the package dir or binary name)")
 	prefix := flag.Bool("prefix", false, "start every terminal line, ghoist's and the app's, with the app name (ghoist daemon sets this)")
 	flag.Usage = func() {
-		fmt.Fprintln(os.Stderr, "usage: ghoist [flags] [build args | binary] [-- app args]\n       ghoist daemon [-config ghoist.json] [-logs dir]")
+		fmt.Fprintln(os.Stderr, "usage: ghoist [flags] [build args | binary] [-- app args]\n       ghoist daemon [-config ghoist.json] [-logs dir]\n       ghoist install [daemon flags]\n       ghoist uninstall")
 		flag.PrintDefaults()
 	}
 	flag.Parse()

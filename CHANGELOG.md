@@ -2,6 +2,7 @@
 
 ## 2026-12-06
 
+- `ghoist install` / `uninstall`: run the daemon as a launchd or systemd service.
 - `ghoist daemon`: run a ghoist per app listed in a JSON config, reloaded live.
 - Run a prebuilt binary, or any command via `sh -c`, in place of building.
 - Daemon: back off restarts of apps that keep dying.

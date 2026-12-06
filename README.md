@@ -135,6 +135,26 @@ the next is due skips that one.
 
 Only one daemon runs per user.
 
+### Install as a service
+
+`ghoist install` runs `ghoist daemon` as a service that starts with the machine and
+restarts if it dies. Its args go to `ghoist daemon`:
+
+```sh
+cd /srv && ghoist install -config ghoist.json -logs /var/log/ghoist
+ghoist uninstall
+```
+
+The service runs in the current dir, with the current `$PATH` (so apps find `go`,
+`caddy`, ...). Run `ghoist install` again to change its args.
+
+- **macOS:** a launchd agent, `~/Library/LaunchAgents/ghoist.plist`, started at
+  login. Output goes to `~/Library/Logs/ghoist.log`.
+  `launchctl print gui/$(id -u)/ghoist` shows its state.
+- **Linux:** a systemd user unit, `~/.config/systemd/user/ghoist.service`, with
+  lingering on so it starts at boot. Output goes to journald:
+  `journalctl --user -u ghoist -f`.
+
 ### Daemon logs
 
 Every terminal line starts with the app's name (ghoist's `-prefix` flag), whether it

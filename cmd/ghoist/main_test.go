@@ -113,3 +113,15 @@ func TestSchedules(t *testing.T) {
 		t.Errorf("cron: next = %v, want %v", got["30 3 * * *"], want)
 	}
 }
+
+func TestSystemdQuote(t *testing.T) {
+	for in, want := range map[string]string{
+		"./cmd/x":            `"./cmd/x"`,
+		`sh -c "echo $HOME"`: `"sh -c \"echo $$HOME\""`,
+		`100% \o/`:           `"100%% \\o/"`,
+	} {
+		if got := systemdQuote(in); got != want {
+			t.Errorf("systemdQuote(%q) = %s; want %s", in, got, want)
+		}
+	}
+}
