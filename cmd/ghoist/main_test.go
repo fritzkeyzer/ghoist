@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestSplitArgs(t *testing.T) {
@@ -57,5 +58,58 @@ func TestSlug(t *testing.T) {
 		if got := slug(in); got != want {
 			t.Errorf("slug(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+func TestParseConfig(t *testing.T) {
+	apps, err := parseConfig([]byte(`[
+		{"dir": "api", "args": ["./cmd/server"]},
+		{"dir": "/srv/x", "args": ["/bin/x"]},
+		{"dir": "api", "args": ["./cmd/server"]}
+	]`), "/etc/ghoist")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dirs []string
+	for _, a := range apps {
+		dirs = append(dirs, a.Dir)
+	}
+	slices.Sort(dirs)
+	if want := []string{"/etc/ghoist/api", "/srv/x"}; !slices.Equal(dirs, want) {
+		t.Errorf("dirs = %q, want %q", dirs, want)
+	}
+	for _, bad := range []string{`{}`, `[{"every": "daily"}]`, `[{"every": "0s"}]`, `[{"cron": "61 * * * *"}]`, `[{"every": "1h", "cron": "@daily"}]`, `[{"name": "a/b"}]`} {
+		if _, err := parseConfig([]byte(bad), "/"); err == nil {
+			t.Errorf("parseConfig(%s): want error", bad)
+		}
+	}
+}
+
+func TestPrefixWriter(t *testing.T) {
+	var b strings.Builder
+	w := &prefixWriter{w: &b, p: []byte("x| ")}
+	for _, s := range []string{"a\nb", "c\n", "\n", "d\ne\n"} {
+		w.Write([]byte(s))
+	}
+	if want := "x| a\nx| bc\nx| \nx| d\nx| e\n"; b.String() != want {
+		t.Errorf("got %q, want %q", b.String(), want)
+	}
+}
+
+func TestSchedules(t *testing.T) {
+	apps, err := parseConfig([]byte(`[{"every": "15m"}, {"cron": "30 3 * * *"}]`), "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 1, 2, 10, 7, 0, 0, time.UTC)
+	got := map[string]time.Time{}
+	for _, a := range apps {
+		got[a.Every+a.Cron] = a.sched.Next(now)
+	}
+	if want := time.Date(2026, 1, 2, 10, 15, 0, 0, time.UTC); !got["15m"].Equal(want) {
+		t.Errorf("every 15m: next = %v, want %v", got["15m"], want)
+	}
+	if want := time.Date(2026, 1, 3, 3, 30, 0, 0, time.UTC); !got["30 3 * * *"].Equal(want) {
+		t.Errorf("cron: next = %v, want %v", got["30 3 * * *"], want)
 	}
 }

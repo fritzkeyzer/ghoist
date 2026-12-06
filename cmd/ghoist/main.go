@@ -4,6 +4,11 @@
 //
 //	ghoist [flags] [build args] [-- app args]
 //
+// If the only build arg is an executable (a path, or a name on $PATH), ghoist
+// runs it instead of building, and restarts it when the file changes.
+//
+// ghoist daemon runs a ghoist per app listed in a config file, see daemon.
+//
 // Build args go to go build and go list. To pass go build flags, put a -- after
 // ghoist's own flags:
 //
@@ -43,6 +48,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -50,28 +56,44 @@ import (
 )
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "daemon" {
+		daemon(os.Args[2:])
+		return
+	}
 	debounce := flag.Duration("debounce", 5*time.Second, "wait for no changes this long before rebuilding (0 rebuilds immediately)")
 	cooldown := flag.Duration("cooldown", 5*time.Second, "minimum time between change-triggered rebuilds")
 	poll := flag.Duration("poll", 2*time.Minute, "rebuild interval, regardless of changes")
-	grace := flag.Duration("grace", 5*time.Second, "wait after SIGTERM before SIGKILL")
+	grace := flag.Duration("grace", 30*time.Second, "wait after SIGTERM before SIGKILL")
 	generate := flag.Bool("generate", true, "run go generate before each build")
 	watch := flag.Bool("watch", true, "rebuild on changes and every poll interval; false builds once")
 	keepAlive := flag.Bool("keepalive", true, "restart the app if it exits, with backoff")
 	logDir := flag.String("logs", "", "also write logs to this dir: ghoist's to logs_ghoist.txt, the app's to a new file per run")
+	nameFlag := flag.String("name", "", "app name, in the binary, log files and -prefix (default: the package dir or binary name)")
+	prefix := flag.Bool("prefix", false, "start every terminal line, ghoist's and the app's, with the app name (ghoist daemon sets this)")
 	flag.Usage = func() {
-		fmt.Fprintln(os.Stderr, "usage: ghoist [flags] [build args] [-- app args]")
+		fmt.Fprintln(os.Stderr, "usage: ghoist [flags] [build args | binary] [-- app args]\n       ghoist daemon [-config ghoist.json] [-logs dir]")
 		flag.PrintDefaults()
 	}
 	flag.Parse()
-	// Colour only a terminal; the log files get plain text.
-	fi, _ := os.Stderr.Stat()
-	term := tint.NewHandler(os.Stderr, &tint.Options{TimeFormat: time.TimeOnly, NoColor: fi == nil || fi.Mode()&os.ModeCharDevice == 0})
-	slog.SetDefault(slog.New(term))
 
 	buildArgs, appArgs := splitArgs(flag.Args())
-	name := appName(buildArgs)
+	prebuilt := binary(buildArgs)
+	name := *nameFlag
+	switch {
+	case strings.ContainsRune(name, '/'):
+		fatal(errors.New("-name must not contain /"))
+	case name != "":
+	case prebuilt != "":
+		name = filepath.Base(prebuilt)
+	default:
+		name = appName(buildArgs)
+	}
 
 	stdout, stderr := io.Writer(os.Stdout), io.Writer(os.Stderr)
+	if *prefix {
+		stdout, stderr = &prefixWriter{w: os.Stdout, p: []byte(name + " | ")}, &prefixWriter{w: os.Stderr, p: []byte(name + " | ")}
+	}
+	term := termLog(stderr)
 	if *logDir != "" {
 		closeLogs, err := openLogs(*logDir, name, term, &stdout, &stderr)
 		if err != nil {
@@ -104,7 +126,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), sigs...)
 	defer stop()
 
-	g := &ghoist{ctx: ctx, dir: dir, name: name, buildArgs: buildArgs, appArgs: appArgs, grace: *grace, generate: *generate, stdout: stdout, stderr: stderr}
+	g := &ghoist{ctx: ctx, dir: dir, name: name, prebuilt: prebuilt, buildArgs: buildArgs, appArgs: appArgs, grace: *grace, generate: *generate, stdout: stdout, stderr: stderr}
 	g.rebuild("start")
 
 	tick := time.NewTicker(500 * time.Millisecond)
@@ -141,34 +163,50 @@ func main() {
 			}
 			if *keepAlive {
 				g.keepAlive()
+			} else if !*watch && !g.app.running() {
+				return // nothing left to do: a one-off run, as ghoist daemon jobs are
 			}
 		}
 	}
 }
 
-// openLogs appends ghoist's log to dir/logs_ghoist.txt, shared by every run,
-// and tees stdout and stderr, which the app writes to, into a new file per run.
-func openLogs(dir, name string, term slog.Handler, stdout, stderr *io.Writer) (close func(), err error) {
+// termLog logs to w, in colour if stderr is a terminal, and returns the handler.
+func termLog(w io.Writer) slog.Handler {
+	fi, _ := os.Stderr.Stat()
+	term := tint.NewHandler(w, &tint.Options{TimeFormat: time.TimeOnly, NoColor: fi == nil || fi.Mode()&os.ModeCharDevice == 0})
+	slog.SetDefault(slog.New(term))
+	return term
+}
+
+// hostLog also logs to dir/logs_ghoist.txt, shared by every run, so each line
+// is dated and tagged with name. The file gets plain text.
+func hostLog(dir, name string, term slog.Handler) (*os.File, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
-	open := func(name string) (*os.File, error) {
-		return os.OpenFile(filepath.Join(dir, name), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
-	}
-	host, err := open("logs_ghoist.txt")
+	f, err := os.OpenFile(filepath.Join(dir, "logs_ghoist.txt"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
 		return nil, err
 	}
-	app, err := open(fmt.Sprintf("log_%s_%s.txt", time.Now().Format("2006-01-02T15-04-05"), name))
+	file := slog.NewTextHandler(f, nil).WithAttrs([]slog.Attr{slog.String("app", name)})
+	slog.SetDefault(slog.New(slog.NewMultiHandler(term, file)))
+	return f, nil
+}
+
+// openLogs sets up hostLog and tees stdout and stderr, which the app writes to,
+// into a new file per run.
+func openLogs(dir, name string, term slog.Handler, stdout, stderr *io.Writer) (close func(), err error) {
+	host, err := hostLog(dir, name, term)
+	if err != nil {
+		return nil, err
+	}
+	app, err := os.OpenFile(filepath.Join(dir, fmt.Sprintf("log_%s_%s.txt", time.Now().Format("2006-01-02T15-04-05"), name)), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
 		host.Close()
 		return nil, err
 	}
-	// Runs share the host log, so date each line and tag it with the app.
-	file := slog.NewTextHandler(host, nil).WithAttrs([]slog.Attr{slog.String("app", name)})
-	slog.SetDefault(slog.New(slog.NewMultiHandler(term, file)))
 	slog.Info("app output", "file", app.Name())
-	*stdout, *stderr = io.MultiWriter(os.Stdout, app), io.MultiWriter(os.Stderr, app)
+	*stdout, *stderr = io.MultiWriter(*stdout, app), io.MultiWriter(*stderr, app)
 	return func() { app.Close(); host.Close() }, nil
 }
 
@@ -180,6 +218,46 @@ func appName(buildArgs []string) string {
 	}
 	first, _, _ := strings.Cut(strings.TrimSpace(string(out)), "\n")
 	return slug(first)
+}
+
+// prefixWriter writes p at the start of every line. It is safe for concurrent
+// use, as ghoist and the app share stderr.
+type prefixWriter struct {
+	mu  sync.Mutex
+	w   io.Writer
+	p   []byte
+	mid bool // within a line
+}
+
+func (pw *prefixWriter) Write(b []byte) (int, error) {
+	pw.mu.Lock()
+	defer pw.mu.Unlock()
+	var out []byte
+	for rest := b; len(rest) > 0; {
+		if !pw.mid {
+			out = append(out, pw.p...)
+		}
+		i := bytes.IndexByte(rest, '\n') + 1
+		if i == 0 {
+			i = len(rest)
+		}
+		out = append(out, rest[:i]...)
+		pw.mid = rest[i-1] != '\n'
+		rest = rest[i:]
+	}
+	if _, err := pw.w.Write(out); err != nil {
+		return 0, err
+	}
+	return len(b), nil
+}
+
+// binary returns the path of args' only arg if it is an executable file, else "".
+func binary(args []string) string {
+	if len(args) != 1 {
+		return ""
+	}
+	path, _ := exec.LookPath(args[0])
+	return path
 }
 
 // slug returns the last of dir's final three elements that isn't a generic
@@ -211,6 +289,7 @@ type ghoist struct {
 	ctx       context.Context // cancelled on shutdown
 	dir       string
 	name      string // binary name prefix, shown in process monitors
+	prebuilt  string // binary to run instead of building, if set
 	buildArgs []string
 	appArgs   []string
 	grace     time.Duration
@@ -234,24 +313,13 @@ const maxBackoff = 30 * time.Second
 // running process.
 func (g *ghoist) rebuild(reason string) {
 	t0 := time.Now()
-	var err error
-	if g.generate {
-		err = goCmd(g.ctx, append([]string{"generate"}, g.buildArgs...)...)
+	// A prebuilt binary runs in place: macOS kills copies of signed system
+	// binaries like /bin/sh.
+	next := g.prebuilt
+	if next == "" {
+		next = filepath.Join(g.dir, "next")
 	}
-	if dirs, err := deps(g.buildArgs); err != nil {
-		slog.Error("list deps", "err", err)
-	} else {
-		g.dirs = dirs
-	}
-	// Fingerprint after generating, so generated files don't trigger another
-	// rebuild, but before building, so edits made during the build do.
-	g.fp = fingerprint(g.dirs)
-
-	next := filepath.Join(g.dir, "next")
-	if err == nil {
-		err = goCmd(g.ctx, append([]string{"build", "-o", next}, g.buildArgs...)...)
-	}
-	if err != nil {
+	if err := g.build(next); err != nil {
 		if g.ctx.Err() != nil {
 			return // interrupted by shutdown
 		}
@@ -275,7 +343,9 @@ func (g *ghoist) rebuild(reason string) {
 		if reason != "poll" {
 			slog.Info("build unchanged", "reason", reason, "took", took)
 		}
-		os.Remove(next)
+		if next != g.prebuilt {
+			os.Remove(next)
+		}
 		// A change may have fixed whatever killed the app (config, .env), so
 		// don't make it wait out the backoff.
 		if reason != "poll" && !g.app.running() {
@@ -283,19 +353,48 @@ func (g *ghoist) rebuild(reason string) {
 		}
 		return
 	}
-	bin := filepath.Join(g.dir, g.name+"-"+hash[:6])
-	if err := os.Rename(next, bin); err != nil {
-		slog.Error("build", "err", err)
-		return
+	bin := next
+	if next != g.prebuilt {
+		bin = filepath.Join(g.dir, g.name+"-"+hash[:6])
+		if err := os.Rename(next, bin); err != nil {
+			slog.Error("build", "err", err)
+			return
+		}
 	}
 	slog.Info("built", "bin", filepath.Base(bin), "reason", reason, "took", took, "dirs", len(g.dirs))
 
 	old := g.bin
 	g.bin, g.hash = bin, hash
 	g.run(true)
-	if old != "" {
+	if old != "" && old != g.prebuilt {
 		os.Remove(old)
 	}
+}
+
+// build generates and builds the app to next, and fingerprints the dirs to
+// watch. A prebuilt binary is only watched.
+func (g *ghoist) build(next string) error {
+	if g.prebuilt != "" {
+		g.dirs = []string{filepath.Dir(g.prebuilt)}
+		g.fp = fingerprint(g.dirs)
+		return nil
+	}
+	var err error
+	if g.generate {
+		err = goCmd(g.ctx, append([]string{"generate"}, g.buildArgs...)...)
+	}
+	if dirs, err := deps(g.buildArgs); err != nil {
+		slog.Error("list deps", "err", err)
+	} else {
+		g.dirs = dirs
+	}
+	// Fingerprint after generating, so generated files don't trigger another
+	// rebuild, but before building, so edits made during the build do.
+	g.fp = fingerprint(g.dirs)
+	if err != nil {
+		return err
+	}
+	return goCmd(g.ctx, append([]string{"build", "-o", next}, g.buildArgs...)...)
 }
 
 // keepAlive restarts the app if it is not running and the backoff has passed.
@@ -320,7 +419,7 @@ func (g *ghoist) run(fresh bool) {
 	}
 	g.retry = time.Now().Add(g.backoff)
 	var err error
-	if g.app, err = start(g.bin, g.appArgs, g.stdout, g.stderr); err != nil {
+	if g.app, err = start(g.bin, g.appArgs, "", g.stdout, g.stderr); err != nil {
 		slog.Error("start", "err", err)
 	}
 }
@@ -421,8 +520,10 @@ type proc struct {
 	uptime time.Duration // set before done is closed
 }
 
-func start(bin string, args []string, stdout, stderr io.Writer) (*proc, error) {
+// start runs bin in dir ("" for the current dir).
+func start(bin string, args []string, dir string, stdout, stderr io.Writer) (*proc, error) {
 	cmd := exec.Command(bin, args...)
+	cmd.Dir = dir
 	cmd.Stdout, cmd.Stderr = stdout, stderr
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
